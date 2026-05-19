@@ -1,0 +1,13 @@
+.env
+outputs/
+uploads/
+__pycache__/
+*.pyc
+*.pyo
+*.mp4
+*.jpg
+*.png
+.DS_Store
+AVATAR-DrUppal.md
+PROJECT_DOC.md
+memory_backup.md
