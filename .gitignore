@@ -10,4 +10,9 @@ __pycache__/
 .DS_Store
 AVATAR-DrUppal.md
 PROJECT_DOC.md
+CLAUDE.md
 memory_backup.md
+
+# Local agent / editor state (keep project skills, drop local settings)
+.agents/
+.claude/settings.local.json

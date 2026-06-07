@@ -17,7 +17,15 @@ GATE_TIMEOUT = 7200  # 2 hours max wait per gate
 def _bot() -> Bot:
     # get_updates_request needs read_timeout > POLL_TIMEOUT (PTB v21+ uses a separate pool)
     get_updates_req = HTTPXRequest(read_timeout=POLL_TIMEOUT + 10, connect_timeout=10)
-    return Bot(token=os.environ["TELEGRAM_BOT_TOKEN"], get_updates_request=get_updates_req)
+    # Default request used by send_message/send_video. PTB's 5s connect timeout is too
+    # tight on networks where httpx stalls on an IPv6 address before falling back to IPv4
+    # (curl connects in <0.3s but the bot times out). Give the connect phase room.
+    default_req = HTTPXRequest(connect_timeout=20, read_timeout=30)
+    return Bot(
+        token=os.environ["TELEGRAM_BOT_TOKEN"],
+        request=default_req,
+        get_updates_request=get_updates_req,
+    )
 
 
 def _chat_id() -> int:
@@ -46,12 +54,27 @@ async def _send(text: str):
     bot = _bot()
     cid = _chat_id()
     for i in range(0, len(text), TG_MAX):
-        await bot.send_message(chat_id=cid, text=text[i:i + TG_MAX])
+        chunk = text[i:i + TG_MAX]
+        # Mirror _poll_once: a single transient ConnectTimeout must not crash the
+        # whole pipeline. Retry the send with backoff before giving up.
+        max_attempts = 10
+        for attempt in range(max_attempts):
+            try:
+                await bot.send_message(chat_id=cid, text=chunk)
+                break
+            except (TelegramError, Exception) as e:
+                if attempt < max_attempts - 1:
+                    backoff = min(60, 2 ** min(attempt, 6))
+                    print(f"[send] Transient error (attempt {attempt+1}/{max_attempts}): {e} — retrying in {backoff}s...")
+                    await asyncio.sleep(backoff)
+                else:
+                    raise
 
 
 async def _poll_once(offset: int | None) -> tuple[list, int | None]:
-    """Fetch one batch of updates. Returns (updates, next_offset). Retries once on transient timeout."""
-    for attempt in range(3):
+    """Fetch one batch of updates. Returns (updates, next_offset). Retries with backoff on transient errors."""
+    max_attempts = 20
+    for attempt in range(max_attempts):
         try:
             bot = _bot()
             updates = await bot.get_updates(
@@ -63,10 +86,11 @@ async def _poll_once(offset: int | None) -> tuple[list, int | None]:
             if updates:
                 next_offset = updates[-1].update_id + 1
             return updates, next_offset
-        except TelegramError as e:
-            if attempt < 2:
-                print(f"[poll] Transient error (attempt {attempt+1}): {e} — retrying...")
-                await asyncio.sleep(2)
+        except (TelegramError, Exception) as e:
+            if attempt < max_attempts - 1:
+                backoff = min(60, 2 ** min(attempt, 6))
+                print(f"[poll] Transient error (attempt {attempt+1}/{max_attempts}): {e} — retrying in {backoff}s...")
+                await asyncio.sleep(backoff)
             else:
                 raise
 

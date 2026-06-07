@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -399,6 +400,264 @@ def _cta_follow_card(cta_id: int, elapsed: float, dur: float,
 
 # ── Typography components ─────────────────────────────────────────────────────
 
+# ── Modern stat-card system (Stepout / editorial / floating-badge inspired) ───
+# Design DNA: giant hero number, textured tonal background, single accent hue,
+# off-center composition, outline icon accent, count-up animation.
+
+def _hex_to_rgb(h: str) -> tuple:
+    h = h.lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+def _rgb_to_hex(r: int, g: int, b: int) -> str:
+    clamp = lambda v: max(0, min(255, int(round(v))))
+    return f"#{clamp(r):02x}{clamp(g):02x}{clamp(b):02x}"
+
+def _mix(hex_color: str, target: str, t: float) -> str:
+    """t=0 -> hex_color, t=1 -> target."""
+    r1, g1, b1 = _hex_to_rgb(hex_color)
+    r2, g2, b2 = _hex_to_rgb(target)
+    return _rgb_to_hex(r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t)
+
+def _rgba(hex_color: str, a: float) -> str:
+    r, g, b = _hex_to_rgb(hex_color)
+    return f"rgba({r},{g},{b},{a})"
+
+
+_HERO_RE = re.compile(
+    r'\s*([₹$€£]?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|K|k|M|B|x|X|\+)?'
+    r'(?:\s+(?:in|of|out of|per|to|x)\s+\d[\d,]*(?:\.\d+)?\s*(?:%|K|M|B)?)?)',
+    re.I,
+)
+
+def _split_hero(body: str) -> tuple:
+    """Split a stat body into (hero number-phrase, caption remainder)."""
+    m = _HERO_RE.match(body)
+    if m and m.group(1).strip():
+        return m.group(1).strip(), body[m.end():].strip(" ,.;:—-")
+    toks = body.split()
+    return (toks[0] if toks else ""), " ".join(toks[1:])
+
+
+def _extract_number(text: str) -> dict | None:
+    """Return count-up params if the stat has exactly one clean number, else None."""
+    body = text.split("—", 1)[0]
+    toks = re.findall(r'\d[\d,]*(?:\.\d+)?', body)
+    if len(toks) != 1:
+        return None
+    m = re.search(r'([₹$€£]?)\s*(\d[\d,]*(?:\.\d+)?)\s*(%|K|k|M|B|x|X|\+)?', body)
+    if not m:
+        return None
+    digits = m.group(2)
+    prefix = m.group(1) or ""
+    suf    = m.group(3) or ""
+    if suf.upper() in ("K", "M", "B"):
+        suf = suf.upper()
+    return {
+        "prefix": prefix,
+        "value": float(digits.replace(",", "")),
+        "suffix": suf,
+        "decimals": len(digits.split(".")[1]) if "." in digits else 0,
+        "has_comma": "," in digits,
+        "display": f"{prefix}{digits}{suf}",
+    }
+
+
+def _hero_parts(stat_text: str) -> tuple:
+    parts  = stat_text.split("—", 1)
+    body   = parts[0].strip()
+    source = parts[1].strip() if len(parts) > 1 else ""
+    hero, caption = _split_hero(body)
+    return hero, caption, source
+
+
+def _num_fontsize(display: str, base: int = 300) -> int:
+    n = len(display.replace(",", "").replace(" ", ""))
+    if n <= 2:  return base
+    if n == 3:  return int(base * 0.90)
+    if n == 4:  return int(base * 0.72)
+    if n == 5:  return int(base * 0.58)
+    return int(base * 0.48)
+
+
+def _zero_display(info: dict) -> str:
+    z = "0" if info["decimals"] == 0 else "0." + "0" * info["decimals"]
+    return f'{info["prefix"]}{z}{info["suffix"]}'
+
+
+def _countup_gsap(num: int, e: float, info: dict) -> list:
+    var = f"c{num}"
+    if info["decimals"] > 0:
+        fmt = f'{var}.v.toFixed({info["decimals"]})'
+    elif info["has_comma"]:
+        fmt = f'Math.round({var}.v).toLocaleString("en-US")'
+    else:
+        fmt = f'Math.round({var}.v)'
+    expr  = f'"{info["prefix"]}"+{fmt}+"{info["suffix"]}"'
+    start = round(e + 0.15, 3)
+    return [
+        f';(function(){{var {var}={{v:0}};'
+        f'tl.to({var},{{v:{info["value"]},duration:1.10,ease:"power2.out",'
+        f'onUpdate:function(){{var el=document.getElementById("scene-{num}-statnum");'
+        f'if(el)el.textContent={expr};}}}},{start:.3f});}})();'
+    ]
+
+
+def _icon_svg(idx: int, color: str, size: int = 68) -> str:
+    icons = [
+        f'<svg width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" stroke="{color}" '
+        f'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'
+        f'<path d="M13 2 L4 14 H11 L11 22 L20 10 H13 Z"/></svg>',                       # bolt
+        f'<svg width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" stroke="{color}" '
+        f'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'
+        f'<path d="M3 17 L9 11 L13 15 L21 7"/><path d="M15 7 H21 V13"/></svg>',          # trend up
+        f'<svg width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" stroke="{color}" '
+        f'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'
+        f'<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.4"/></svg>',       # target
+        f'<svg width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" stroke="{color}" '
+        f'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'
+        f'<path d="M12 21 C12 21 4 14.5 4 8.8 A4.2 4.2 0 0 1 12 6 A4.2 4.2 0 0 1 20 8.8 '
+        f'C20 14.5 12 21 12 21 Z"/></svg>',                                              # heart
+    ]
+    return icons[idx % len(icons)]
+
+
+def _wrap_top(num: int, e: float, d: float, inner: str) -> str:
+    return (f'<div {_clip_attrs(num, "bg", round(e, 3), round(d, 3), 1)} '
+            f'style="{_top("overflow:hidden;")}">{inner}</div>')
+
+
+def build_stat_card(num: int, e: float, d: float, stat_text: str,
+                    accent: str, variant: str) -> tuple:
+    """Modern stat card. variant in {'hero','editorial'}. Returns (inner_html, gsap_lines)."""
+    hero, caption, source = _hero_parts(stat_text)
+    info  = _extract_number(stat_text)
+    disp  = info["display"] if info else hero
+    init  = _zero_display(info) if info else hero
+    gsap: list = []
+
+    if variant == "editorial":
+        bg    = "#0a0a0a"
+        c_num = _mix(accent, "#ffffff", 0.14)
+        c_cap = "#cfcfcf"
+        rule  = _rgba(accent, 0.55)
+        grid  = _rgba(accent, 0.06)
+        c_src = _mix(accent, "#ffffff", 0.40)
+        fs    = _num_fontsize(disp, base=340)
+        idx2  = f"{num:02d}"
+        inner = (
+            f'<div style="width:100%;height:100%;background:{bg};padding:70px 64px;'
+            f'display:flex;flex-direction:column;justify-content:space-between;'
+            f'position:relative;overflow:hidden;">'
+            f'<div id="scene-{num}-grid" style="position:absolute;inset:-40px;'
+            f'background-image:linear-gradient({grid} 1px,transparent 1px),'
+            f'linear-gradient(90deg,{grid} 1px,transparent 1px);'
+            f'background-size:58px 58px;pointer-events:none;"></div>'
+            f'<div style="position:relative;display:flex;justify-content:space-between;align-items:flex-start;">'
+            f'<p style="font-family:{F};font-size:38px;font-weight:800;color:{c_num};margin:0;letter-spacing:1px;">{idx2}</p>'
+            f'<p style="font-family:{F};font-size:24px;font-weight:600;letter-spacing:2px;'
+            f'text-transform:uppercase;color:{c_src};margin:0;text-align:right;max-width:380px;">{source}</p>'
+            f'</div>'
+            f'<div style="position:relative;width:100%;height:2px;background:{rule};"></div>'
+            f'<div style="position:relative;">'
+            f'<p id="scene-{num}-statnum" style="font-family:{F};font-size:{fs}px;font-weight:800;'
+            f'letter-spacing:-8px;line-height:0.82;color:{c_num};margin:0;">{init}</p>'
+            f'<p id="scene-{num}-cap" style="font-family:{F};font-size:42px;font-weight:500;'
+            f'color:{c_cap};max-width:760px;margin:22px 0 0;line-height:1.2;">{caption}</p>'
+            f'</div></div>'
+        )
+    else:  # hero (Stepout-style)
+        c_lo  = _mix(accent, "#000000", 0.85)
+        c_hi  = _mix(accent, "#000000", 0.72)
+        c_num = _mix(accent, "#ffffff", 0.30)
+        c_cap = _mix(accent, "#ffffff", 0.60)
+        grid  = _rgba(accent, 0.10)
+        fs    = _num_fontsize(disp, base=300)
+        icon  = _icon_svg(num, c_num, 68)
+        inner = (
+            f'<div style="width:100%;height:100%;background:linear-gradient(155deg,{c_hi} 0%,{c_lo} 100%);'
+            f'padding:64px;display:flex;flex-direction:column;justify-content:space-between;'
+            f'position:relative;overflow:hidden;">'
+            f'<div id="scene-{num}-grid" style="position:absolute;inset:-40px;'
+            f'background-image:linear-gradient({grid} 1px,transparent 1px),'
+            f'linear-gradient(90deg,{grid} 1px,transparent 1px);'
+            f'background-size:56px 56px;pointer-events:none;"></div>'
+            f'<div style="position:relative;display:flex;justify-content:space-between;align-items:flex-start;">'
+            f'<div id="scene-{num}-icon" style="line-height:0;">{icon}</div>'
+            f'<p style="font-family:{F};font-size:24px;font-weight:600;letter-spacing:2px;'
+            f'text-transform:uppercase;color:{c_cap};margin:0;text-align:right;max-width:380px;">{source}</p>'
+            f'</div>'
+            f'<div style="position:relative;">'
+            f'<p id="scene-{num}-statnum" style="font-family:{F};font-size:{fs}px;font-weight:800;'
+            f'letter-spacing:-6px;line-height:0.86;color:{c_num};margin:0;">{init}</p>'
+            f'<p id="scene-{num}-cap" style="font-family:{F};font-size:46px;font-weight:600;'
+            f'color:{c_cap};max-width:800px;margin:18px 0 0;line-height:1.2;">{caption}</p>'
+            f'</div></div>'
+        )
+        gsap.append(
+            f'  tl.from("#scene-{num}-icon",{{opacity:0,scale:0.4,rotation:-25,'
+            f'duration:0.45,ease:"back.out(2)"}},{round(e + 0.10, 3):.3f});'
+        )
+
+    # Slow grid parallax drift so the background is never frozen
+    gsap.append(
+        f'  tl.fromTo("#scene-{num}-grid",{{x:0,y:0}},'
+        f'{{x:28,y:28,duration:{round(d, 3):.3f},ease:"none"}},{round(e, 3):.3f});'
+    )
+    # Hero number: count-up if numeric, else scale-pop
+    if info:
+        gsap.append(
+            f'  tl.from("#scene-{num}-statnum",{{opacity:0,y:30,duration:0.5,'
+            f'ease:"power3.out"}},{round(e + 0.12, 3):.3f});'
+        )
+        gsap += _countup_gsap(num, e, info)
+    else:
+        gsap.append(
+            f'  tl.from("#scene-{num}-statnum",{{opacity:0,scale:0.72,duration:0.55,'
+            f'ease:"back.out(2.1)"}},{round(e + 0.12, 3):.3f});'
+        )
+    gsap.append(
+        f'  tl.from("#scene-{num}-cap",{{opacity:0,y:26,duration:0.4,'
+        f'ease:"power2.out"}},{round(e + 0.5, 3):.3f});'
+    )
+    return inner, gsap
+
+
+def build_badge(num: int, e: float, d: float, stat_text: str,
+                accent: str, track: int = 7) -> tuple:
+    """Floating circular stat badge that sits OVER a B-roll photo (Campaign-style)."""
+    info  = _extract_number(stat_text)
+    hero, caption, source = _hero_parts(stat_text)
+    disp  = info["display"] if info else hero
+    init  = _zero_display(info) if info else hero
+    label = " ".join(caption.split()[:4]).upper() if caption else source.upper()
+    c_num = _mix(accent, "#ffffff", 0.24)
+    fs    = _num_fontsize(disp, base=112)
+    box   = (
+        f'<div id="scene-{num}-badgebox" style="width:300px;height:300px;border-radius:50%;'
+        f'background:rgba(8,8,8,0.74);border:2px solid {c_num};display:flex;flex-direction:column;'
+        f'align-items:center;justify-content:center;text-align:center;'
+        f'box-shadow:0 12px 44px rgba(0,0,0,0.5);">'
+        f'<p id="scene-{num}-statnum" style="font-family:{F};font-size:{fs}px;font-weight:800;'
+        f'letter-spacing:-2px;color:{c_num};margin:0;line-height:1;">{init}</p>'
+        f'<p style="font-family:{F};font-size:20px;font-weight:700;letter-spacing:2px;'
+        f'text-transform:uppercase;color:#fff;margin:12px 18px 0;line-height:1.2;">{label}</p>'
+        f'</div>'
+    )
+    clip = (
+        f'<div {_clip_attrs(num, "badge", round(e, 3), round(d, 3), track)} '
+        f'style="position:absolute;bottom:130px;left:64px;">{box}</div>'
+    )
+    gsap = [
+        f'  tl.from("#scene-{num}-badgebox",{{opacity:0,scale:0.5,duration:0.5,'
+        f'ease:"back.out(2)"}},{round(e + 0.10, 3):.3f});'
+    ]
+    if info:
+        gsap += _countup_gsap(num, e, info)
+    return clip, gsap
+
+
 def _parse_stat(stat_text: str) -> tuple:
     parts  = stat_text.split("—", 1)
     body   = parts[0].strip()
@@ -434,14 +693,25 @@ def _headline_from_vo(voiceover: str, max_words: int = 5) -> tuple[str, str]:
 
 
 def _card_keyword_fallback(scene: dict) -> str:
+    accent = os.environ.get("CREATOR_ACCENT_COLOR", ORANGE)
     vo = scene.get("voiceover", "")
     head, sub = _headline_from_vo(vo, max_words=5)
+    c_lo = _mix(accent, "#000000", 0.85)
+    c_hi = _mix(accent, "#000000", 0.72)
+    c_h  = _mix(accent, "#ffffff", 0.30)
+    c_s  = _mix(accent, "#ffffff", 0.60)
+    grid = _rgba(accent, 0.09)
     return f"""
-<div style="width:100%;height:100%;display:flex;flex-direction:column;
-  align-items:center;justify-content:center;
-  background:{BG_GRAD};padding:60px 56px;">
-  <p style="{T_NUM};margin:0 0 20px;">{head}</p>
-  <p style="{T_MAIN};max-width:900px;">{sub}</p>
+<div style="width:100%;height:100%;position:relative;overflow:hidden;
+  display:flex;flex-direction:column;justify-content:center;
+  background:linear-gradient(155deg,{c_hi} 0%,{c_lo} 100%);padding:64px;">
+  <div style="position:absolute;inset:-40px;pointer-events:none;
+    background-image:linear-gradient({grid} 1px,transparent 1px),
+    linear-gradient(90deg,{grid} 1px,transparent 1px);background-size:56px 56px;"></div>
+  <p style="position:relative;font-family:{F};font-size:88px;font-weight:800;
+    letter-spacing:-3px;line-height:1.0;color:{c_h};margin:0;">{head}</p>
+  <p style="position:relative;font-family:{F};font-size:44px;font-weight:500;
+    color:{c_s};max-width:820px;margin:22px 0 0;line-height:1.25;">{sub}</p>
 </div>"""
 
 
@@ -530,9 +800,11 @@ def _build_index_html(script: dict, avatar_clips: dict[int, str],
                       timings: list[tuple[float, float]]) -> str:
     scenes  = script["scenes"]
     total_s = round(timings[-1][0] + timings[-1][1], 3)
+    accent  = os.environ.get("CREATOR_ACCENT_COLOR", ORANGE)
 
     clips: list[str] = []
     gsap:  list[str] = []
+    stat_idx = 0   # alternate hero / editorial across STAT_CARD scenes
 
     for idx, (scene, (raw_e, raw_d)) in enumerate(zip(scenes, timings)):
         e = round(raw_e, 3)
@@ -568,25 +840,26 @@ def _build_index_html(script: dict, avatar_clips: dict[int, str],
                 clips.append(_bg_img_fs(num, e, d, img))
             else:
                 clips.append(_bg_solid(num, e, d, "#111"))
+            # Floating stat badge over the photo (Campaign-style) when the
+            # scene carries a clean single-number stat
+            badge_src = spec.get("stat_text", "")
+            if badge_src and _extract_number(badge_src):
+                bc, bg = build_badge(num, e, d, badge_src, accent)
+                clips.append(bc); gsap.extend(bg)
             kc, kg = _karaoke_captions(num, e, d, vo, bottom=80)
             clips.extend(kc); gsap.extend(kg)
 
         elif stype == "STAT_CARD":
-            clips.append(_bg_stat_top(num, e, d, spec.get("stat_text", "")))
+            variant = "editorial" if (stat_idx % 2 == 1) else "hero"
+            inner, sg = build_stat_card(num, e, d, spec.get("stat_text", ""),
+                                        accent, variant)
+            clips.append(_wrap_top(num, e, d, inner))
             clips.append(_divider(num, e, d))
             clips.append(_av_bottom(num, e, d, av))
             kc, kg = _karaoke_captions(num, e, d, vo, bottom=60)
             clips.extend(kc); gsap.extend(kg)
-            # Animated stat pop-in
-            gsap.append(f'  tl.from("#scene-{num}-stat-num",'
-                        f'{{opacity:0,scale:0.65,duration:0.45,ease:"back.out(2.5)"}},'
-                        f'{round(e+0.15,3):.3f});')
-            gsap.append(f'  tl.from("#scene-{num}-stat-body",'
-                        f'{{opacity:0,y:24,duration:0.35,ease:"power2.out"}},'
-                        f'{round(e+0.55,3):.3f});')
-            gsap.append(f'  tl.from("#scene-{num}-stat-src",'
-                        f'{{opacity:0,duration:0.3,ease:"power2.out"}},'
-                        f'{round(e+0.80,3):.3f});')
+            gsap.extend(sg)
+            stat_idx += 1
 
         elif stype in ("AVATAR_LOWERTHIRD", "ARTICLE_SCREENSHOT"):
             if img:
